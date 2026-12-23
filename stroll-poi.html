@@ -283,6 +283,61 @@
         let app = null;
         let userDocId = null;
 
+        // ---- Live places from OpenStreetMap ----
+        const MAX_ROUTE_KM = 8; // keeps searches small
+        const ALIASES = { bookstore: 'books', coffee_shop: 'cafe', market: 'marketplace' };
+        const KEYS = ['amenity', 'leisure', 'shop', 'tourism'];
+
+        // One search per route for all categories, saved in this browser for a day
+        let pending = null;
+        async function placesAlongRoute(route, categories) {
+            const wanted = new Map(categories.map(c => [ALIASES[c] || c, c]));
+            const values = [...wanted.keys()].map(v => v.replace(/[^\w-]/g, '')).sort().join('|');
+            const line = [route.from, route.to].map(p => `${p.lat.toFixed(5)},${p.lon.toFixed(5)}`).join(',');
+            const cacheKey = `strollPlaces:${line}:${values}`;
+            try {
+                const saved = JSON.parse(localStorage.getItem(cacheKey));
+                if (saved && Date.now() - saved.time < 86400000) return saved.places;
+            } catch { /* no usable saved copy */ }
+
+            if (pending?.key === cacheKey) return pending.promise;
+            const promise = (async () => {
+                const filters = KEYS.map(k =>
+                    `nwr["${k}"~"^(${values})$"]["name"](around:${MAX_OFF_ROUTE_M},${line});`).join('');
+                const res = await fetch('https://overpass-api.de/api/interpreter', {
+                    method: 'POST',
+                    body: new URLSearchParams({ data: `[out:json][timeout:25];(${filters});out center 300;` })
+                });
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const data = await res.json();
+                if (data.remark) throw new Error(data.remark);
+
+                const places = data.elements.map(el => {
+                    const t = el.tags, p = el.center || el;
+                    const value = KEYS.map(k => t[k]).find(v => wanted.has(v));
+                    const street = [t['addr:housenumber'], t['addr:street']].filter(Boolean).join(' ');
+                    return {
+                        _id: `${el.type}/${el.id}`, name: t.name, amenity: wanted.get(value),
+                        address: street ? [street, t['addr:city'], t['addr:postcode']].filter(Boolean).join(', ') : '',
+                        X: p.lon, Y: p.lat
+                    };
+                });
+                try {
+                    localStorage.setItem(cacheKey, JSON.stringify({ time: Date.now(), places }));
+                } catch { /* storage full: search again next time */ }
+                return places;
+            })();
+            pending = { key: cacheKey, promise };
+            try { return await promise; } finally { pending = null; }
+        }
+
+        function showMessage(title, detail) {
+            currentPOI = null;
+            showMap(null);
+            document.querySelector('.poi-name').textContent = title;
+            document.querySelector('.poi-distance').textContent = detail;
+        }
+
         function parseAmenities(raw) {
             if (!raw) return [];
             if (typeof raw === 'string') {
@@ -453,35 +508,41 @@
                 }
 
                 const route = readRoute();
-                // Try the chosen type first, then the other types, until something is near the route
-                const types = [amenityChoice, ...amenities.map(a => a.amenity)
-                    .filter(t => t !== amenityChoice).sort(() => Math.random() - 0.5)];
-                let docs = [];
-                for (const type of types) {
-                    const snap = await getDocs(query(collection(db, 'pois'), where('amenity', '==', type)));
-                    docs = route
-                        ? snap.docs.filter(d => metresOffRoute(d.data(), route) <= MAX_OFF_ROUTE_M)
-                        : snap.docs;
-                    if (docs.length) break;
+                if (!route) {
+                    showMessage('No route yet', 'Go back and enter your start and destination.');
+                    return;
                 }
-
-                if (!docs.length) {
-                    currentPOI = null;
-                    showMap(null);
-                    document.querySelector('.poi-name').textContent = 'No places found along this route';
-                    document.querySelector('.poi-distance').textContent = 'Try a longer walk or another destination.';
+                const km = Math.hypot(route.to.lat - route.from.lat,
+                    (route.to.lon - route.from.lon) * Math.cos(route.from.lat * Math.PI / 180)) * 111;
+                if (km > MAX_ROUTE_KM) {
+                    showMessage('That route is too long', 'Try one under about 5 miles.');
                     return;
                 }
 
-                let availableDocs = docs.filter(d => !shownPOIs.includes(d.id));
-                if (availableDocs.length === 0) {
-                    shownPOIs = [];
-                    availableDocs = docs;
+                let places;
+                try {
+                    places = await placesAlongRoute(route, amenities.map(a => a.amenity));
+                } catch (err) {
+                    console.error('Place search failed:', err);
+                    showMessage('The map server is busy', 'Wait a minute, then tap refresh.');
+                    return;
                 }
 
-                const chosenDoc = availableDocs[Math.floor(Math.random() * availableDocs.length)];
-                currentPOI = { ...chosenDoc.data(), _id: chosenDoc.id };
-                shownPOIs.push(chosenDoc.id);
+                // Chosen type first, then any other type from the cluster
+                const matches = places.filter(p => p.amenity === amenityChoice);
+                const pool = matches.length ? matches : places;
+                if (!pool.length) {
+                    showMessage('No places found along this route', 'Try a longer walk or another destination.');
+                    return;
+                }
+
+                let available = pool.filter(p => !shownPOIs.includes(p._id));
+                if (!available.length) {
+                    shownPOIs = [];
+                    available = pool;
+                }
+                currentPOI = available[Math.floor(Math.random() * available.length)];
+                shownPOIs.push(currentPOI._id);
                 if (shownPOIs.length > 10) shownPOIs.shift();
 
                 updateUI();
@@ -712,8 +773,8 @@
                 const lon = parseFloat(currentPOI.X ?? currentPOI.x ?? currentPOI.longitude ?? currentPOI.lon);
                 const search = [name, address].filter(Boolean).join(', ')
                     || (Number.isFinite(lat) && Number.isFinite(lon) ? `${lat},${lon}` : '');
-                // Without an address, keep the search in New York
-                const query = address || !name ? search : `${name}, New York, NY`;
+                // Without an address, the exact spot is more reliable than the name
+                const query = !address && Number.isFinite(lat) && Number.isFinite(lon) ? `${lat},${lon}` : search;
                 const url = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(query);
                 console.log('Opening Maps:', url);
                 // If the browser blocks the new tab, open in this one
