@@ -623,8 +623,7 @@
             const input = document.getElementById(inputId);
             if (input.dataset.lat) return { lat: +input.dataset.lat, lon: +input.dataset.lon };
             const params = new URLSearchParams({
-                q: input.value.trim(), limit: 1,
-                bbox: '-74.2591,40.5795,-73.7034,40.9176'
+                q: input.value.trim(), limit: 1
             });
             const res = await fetch('https://photon.komoot.io/api/?' + params);
             if (!res.ok) throw new Error('HTTP ' + res.status);
@@ -633,6 +632,12 @@
             const [lon, lat] = match.geometry.coordinates;
             return { lat, lon };
         }
+
+        // Used only to rank nearby suggestions first; fine if the user says no
+        let userLocation = null;
+        navigator.geolocation?.getCurrentPosition(
+            p => userLocation = { lat: p.coords.latitude, lon: p.coords.longitude },
+            () => {});
 
         function setUpSuggestions(inputId, listId) {
             const input = document.getElementById(inputId);
@@ -659,12 +664,14 @@
                     const params = new URLSearchParams({
                         q: query,
                         limit: 8,
-                        lang: 'en',
-                        bbox: '-74.2591,40.5795,-73.7034,40.9176' // New York City area
+                        lang: 'en'
                     });
                     const start = document.getElementById('starting-point').dataset;
-                    params.set('lat', start.lat || '40.7549');
-                    params.set('lon', start.lon || '-73.9840');
+                    const near = start.lat ? start : userLocation;
+                    if (near) {
+                        params.set('lat', near.lat);
+                        params.set('lon', near.lon);
+                    }
                     try {
                         const res = await fetch('https://photon.komoot.io/api/?' + params,
                             { signal: controller.signal });
@@ -673,7 +680,7 @@
 
                         const labels = features.map(({ properties: p }) => {
                             const street = [p.housenumber, p.street].filter(Boolean).join(' ');
-                            const parts = [p.name, street, p.locality, p.district || p.city, p.postcode];
+                            const parts = [p.name, street, p.locality, p.district, p.city, p.state, p.country];
                             return [...new Set(parts.filter(Boolean))].join(', ');
                         });
 
