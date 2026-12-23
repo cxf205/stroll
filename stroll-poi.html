@@ -126,7 +126,7 @@
 
         .map-container {
             width: 100%;
-            height: 220px;
+            height: 280px;
             background: white;
             border-radius: 20px;
             overflow: hidden;
@@ -206,6 +206,11 @@
             to { transform: rotate(360deg); }
         }
     </style>
+    <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.css">
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/leaflet/1.9.4/leaflet.min.js"></script>
+    <style>
+        #routeMap { width: 100%; height: 100%; border-radius: inherit; isolation: isolate; }
+    </style>
 </head>
 <body>
     <div class="phone-container">
@@ -229,24 +234,7 @@
         
         <div class="content">
             <div class="map-container">
-                <svg class="map-image" viewBox="0 0 270 280" xmlns="http://www.w3.org/2000/svg">
-                    <rect width="270" height="280" fill="#e8f5e9"/>
-                    <line x1="0" y1="140" x2="270" y2="140" stroke="#cbd5e0" stroke-width="8"/>
-                    <line x1="135" y1="0" x2="135" y2="280" stroke="#cbd5e0" stroke-width="8"/>
-                    <rect x="20" y="20" width="80" height="80" fill="#81c784" rx="8"/>
-                    <rect x="170" y="170" width="80" height="80" fill="#81c784" rx="8"/>
-                    <rect x="150" y="30" width="40" height="50" fill="#a0aec0" rx="4"/>
-                    <rect x="200" y="40" width="35" height="60" fill="#a0aec0" rx="4"/>
-                    <rect x="30" y="160" width="50" height="45" fill="#a0aec0" rx="4"/>
-                    <rect x="90" y="175" width="30" height="55" fill="#a0aec0" rx="4"/>
-                    <circle cx="135" cy="140" r="20" fill="#4a9b63" opacity="0.3"/>
-                    <circle cx="135" cy="140" r="10" fill="#4a9b63"/>
-                    <circle cx="135" cy="140" r="5" fill="white"/>
-                    <g transform="translate(180, 90)">
-                        <path d="M 0 -20 Q -8 -20, -8 -12 L -8 12 Q -8 20, 0 20 Q 8 20, 8 12 L 8 -12 Q 8 -20, 0 -20 Z" fill="#8b5a3c"/>
-                        <circle cx="0" cy="25" r="3" fill="#8b5a3c"/>
-                    </g>
-                </svg>
+                <div id="routeMap"></div>
             </div>
             
             <h1>Nearby POI</h1>
@@ -479,6 +467,7 @@
 
                 if (!docs.length) {
                     currentPOI = null;
+                    showMap(null);
                     document.querySelector('.poi-name').textContent = 'No places found along this route';
                     document.querySelector('.poi-distance').textContent = 'Try a longer walk or another destination.';
                     return;
@@ -508,6 +497,7 @@
             const nearby = route ? mockPOIs.filter(poi => metresOffRoute(poi, route) <= MAX_OFF_ROUTE_M) : mockPOIs;
             if (!nearby.length) {
                 currentPOI = null;
+                showMap(null);
                 document.querySelector('.poi-name').textContent = 'No places found along this route';
                 document.querySelector('.poi-distance').textContent = 'Try a longer walk or another destination.';
                 return;
@@ -525,7 +515,62 @@
             updateUI();
         }
 
+        // ---- Map ----
+        let map, layer, mapRequest = 0;
+
+        async function showMap(poi) {
+            if (!window.L) return; // map library did not load
+            const requestId = ++mapRequest;
+            if (!map) {
+                map = L.map('routeMap').setView([40.7359, -73.9911], 13);
+                L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
+                    maxZoom: 19,
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors | Routing: FOSSGIS'
+                }).addTo(map);
+                layer = L.layerGroup().addTo(map);
+            }
+            layer.clearLayers();
+
+            const route = readRoute();
+            const lat = parseFloat(poi?.Y ?? poi?.y ?? poi?.latitude ?? poi?.lat);
+            const lon = parseFloat(poi?.X ?? poi?.x ?? poi?.longitude ?? poi?.lon);
+            const stop = Number.isFinite(lat) && Number.isFinite(lon) ? [lat, lon] : null;
+
+            const points = [];
+            function mark(point, label, color) {
+                const text = document.createElement('span');
+                text.textContent = label;
+                L.circleMarker(point, { radius: 8, color: 'white', weight: 2, fillColor: color, fillOpacity: 1 })
+                    .bindTooltip(text, { permanent: color === '#8b5a3c', direction: 'top' })
+                    .addTo(layer);
+                points.push(point);
+            }
+            if (route) mark([route.from.lat, route.from.lon], 'Start', '#4a9b63');
+            if (stop) mark(stop, poi.name || 'Recommended place', '#8b5a3c');
+            if (route) mark([route.to.lat, route.to.lon], 'Destination', '#667eea');
+            if (!points.length) return;
+            map.fitBounds(points, { padding: [35, 35], maxZoom: 16 });
+            if (!route) return;
+
+            // Walking path: start -> place -> destination
+            const path = points.map(([a, o]) => `${o},${a}`).join(';');
+            try {
+                const res = await fetch(`https://routing.openstreetmap.de/routed-foot/route/v1/foot/${path}?overview=full&geometries=geojson`);
+                if (!res.ok) throw new Error('HTTP ' + res.status);
+                const line = (await res.json()).routes[0].geometry.coordinates.map(([o, a]) => [a, o]);
+                if (requestId !== mapRequest) return; // a newer place is showing
+                L.polyline(line, { color: '#667eea', weight: 5, opacity: 0.8 }).addTo(layer);
+                map.fitBounds(line, { padding: [25, 25] });
+            } catch (err) {
+                console.warn('Walking route unavailable:', err);
+                if (requestId === mapRequest) {
+                    L.polyline(points, { color: '#667eea', weight: 3, dashArray: '6 8' }).addTo(layer);
+                }
+            }
+        }
+
         function updateUI() {
+            showMap(currentPOI);
             document.querySelector('.poi-name').textContent = currentPOI.name || 'Recommended Place';
             const route = readRoute();
             const off = route ? metresOffRoute(currentPOI, route) : Infinity;
