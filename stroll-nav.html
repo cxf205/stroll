@@ -658,10 +658,13 @@
                     controller = new AbortController();
                     const params = new URLSearchParams({
                         q: query,
-                        limit: 5,
+                        limit: 8,
                         lang: 'en',
                         bbox: '-74.2591,40.5795,-73.7034,40.9176' // New York City area
                     });
+                    const start = document.getElementById('starting-point').dataset;
+                    params.set('lat', start.lat || '40.7549');
+                    params.set('lon', start.lon || '-73.9840');
                     try {
                         const res = await fetch('https://photon.komoot.io/api/?' + params,
                             { signal: controller.signal });
@@ -681,7 +684,17 @@
                             const [lon, lat] = features[i].geometry.coordinates;
                             const li = document.createElement('li');
                             li.className = 'autocomplete-item';
-                            li.textContent = label;
+                            const { name } = features[i].properties;
+                            if (name && label.startsWith(name)) {
+                                const title = document.createElement('strong');
+                                title.textContent = name;
+                                const address = document.createElement('span');
+                                address.textContent = label.slice(name.length).replace(/^, /, ' ');
+                                address.style.opacity = '0.6';
+                                li.append(title, address);
+                            } else {
+                                li.textContent = label;
+                            }
                             li.addEventListener('click', () => {
                                 input.value = label;
                                 input.dataset.lat = lat;
