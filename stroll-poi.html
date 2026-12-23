@@ -252,8 +252,8 @@
             <h1>Nearby POI</h1>
             
             <div class="poi-box">
-                <div class="poi-name">Blue Bottle Coffee</div>
-                <div class="poi-distance">450 W 15th St, New York, NY 10011</div>
+                <div class="poi-name">Finding a place…</div>
+                <div class="poi-distance"></div>
             </div>
             
             <button class="button" id="detailsBtn">See Details</button>
@@ -276,13 +276,13 @@
         };
 
         const mockPOIs = [
-            { name: "Blue Bottle Coffee", address: "450 W 15th St, New York, NY 10011", type: "coffee_shop", amenity: "cafe" },
-            { name: "Stumptown Coffee Roasters", address: "30 W 8th St, New York, NY 10011", type: "coffee_shop", amenity: "cafe" },
-            { name: "The High Line", address: "New York, NY 10011", type: "park", amenity: "park" },
-            { name: "Chelsea Market", address: "75 9th Ave, New York, NY 10011", type: "market", amenity: "marketplace" },
-            { name: "Joe's Pizza", address: "7 Carmine St, New York, NY 10014", type: "restaurant", amenity: "restaurant" },
-            { name: "Washington Square Park", address: "Washington Square, New York, NY 10012", type: "park", amenity: "park" },
-            { name: "Strand Bookstore", address: "828 Broadway, New York, NY 10003", type: "bookstore", amenity: "bookstore" }
+            { name: "Blue Bottle Coffee", lat: 40.7425, lon: -74.0061, address: "450 W 15th St, New York, NY 10011", type: "coffee_shop", amenity: "cafe" },
+            { name: "Stumptown Coffee Roasters", lat: 40.7328, lon: -73.9980, address: "30 W 8th St, New York, NY 10011", type: "coffee_shop", amenity: "cafe" },
+            { name: "The High Line", lat: 40.7480, lon: -74.0048, address: "New York, NY 10011", type: "park", amenity: "park" },
+            { name: "Chelsea Market", lat: 40.7424, lon: -74.0061, address: "75 9th Ave, New York, NY 10011", type: "market", amenity: "marketplace" },
+            { name: "Joe's Pizza", lat: 40.7306, lon: -74.0022, address: "7 Carmine St, New York, NY 10014", type: "restaurant", amenity: "restaurant" },
+            { name: "Washington Square Park", lat: 40.7308, lon: -73.9973, address: "Washington Square, New York, NY 10012", type: "park", amenity: "park" },
+            { name: "Strand Bookstore", lat: 40.7333, lon: -73.9911, address: "828 Broadway, New York, NY 10003", type: "bookstore", amenity: "bookstore" }
         ];
 
         let currentPOI = null;
@@ -321,6 +321,28 @@
                 });
             }
             return [{ amenity: String(raw), frequency: 1 }];
+        }
+
+        const MAX_OFF_ROUTE_M = 500; // how far from the straight start-to-end line
+
+        function readRoute() {
+            try {
+                const r = JSON.parse(sessionStorage.getItem('strollRoute'));
+                return r && r.from && r.to ? r : null;
+            } catch { return null; }
+        }
+
+        // Metres from a place to the straight line between start and destination
+        function metresOffRoute(poi, { from, to }) {
+            const lon = parseFloat(poi.X ?? poi.x ?? poi.longitude ?? poi.lon);
+            const lat = parseFloat(poi.Y ?? poi.y ?? poi.latitude ?? poi.lat);
+            if (!(Math.abs(lat) <= 90 && Math.abs(lon) <= 180)) return Infinity;
+            const kx = 111320 * Math.cos(from.lat * Math.PI / 180), ky = 110540;
+            const bx = (to.lon - from.lon) * kx, by = (to.lat - from.lat) * ky;
+            const px = (lon - from.lon) * kx, py = (lat - from.lat) * ky;
+            const len2 = bx * bx + by * by;
+            const t = len2 ? Math.max(0, Math.min(1, (px * bx + py * by) / len2)) : 0;
+            return Math.hypot(px - t * bx, py - t * by);
         }
 
         function weightedPick(items) {
@@ -442,20 +464,30 @@
                     console.log('✅ Using preference:', amenityChoice);
                 }
 
-                const poisRef = collection(db, 'pois');
-                const poisQ = query(poisRef, where('amenity', '==', amenityChoice));
-                const poisSnap = await getDocs(poisQ);
+                const route = readRoute();
+                // Try the chosen type first, then the other types, until something is near the route
+                const types = [amenityChoice, ...amenities.map(a => a.amenity)
+                    .filter(t => t !== amenityChoice).sort(() => Math.random() - 0.5)];
+                let docs = [];
+                for (const type of types) {
+                    const snap = await getDocs(query(collection(db, 'pois'), where('amenity', '==', type)));
+                    docs = route
+                        ? snap.docs.filter(d => metresOffRoute(d.data(), route) <= MAX_OFF_ROUTE_M)
+                        : snap.docs;
+                    if (docs.length) break;
+                }
 
-                if (poisSnap.empty) {
-                    console.warn('No POIs found for', amenityChoice);
-                    loadPOIMock();
+                if (!docs.length) {
+                    currentPOI = null;
+                    document.querySelector('.poi-name').textContent = 'No places found along this route';
+                    document.querySelector('.poi-distance').textContent = 'Try a longer walk or another destination.';
                     return;
                 }
 
-                let availableDocs = poisSnap.docs.filter(d => !shownPOIs.includes(d.id));
+                let availableDocs = docs.filter(d => !shownPOIs.includes(d.id));
                 if (availableDocs.length === 0) {
                     shownPOIs = [];
-                    availableDocs = poisSnap.docs;
+                    availableDocs = docs;
                 }
 
                 const chosenDoc = availableDocs[Math.floor(Math.random() * availableDocs.length)];
@@ -472,10 +504,18 @@
         }
 
         function loadPOIMock() {
-            let availablePOIs = mockPOIs.filter(poi => !shownPOIs.includes(poi.name));
+            const route = readRoute();
+            const nearby = route ? mockPOIs.filter(poi => metresOffRoute(poi, route) <= MAX_OFF_ROUTE_M) : mockPOIs;
+            if (!nearby.length) {
+                currentPOI = null;
+                document.querySelector('.poi-name').textContent = 'No places found along this route';
+                document.querySelector('.poi-distance').textContent = 'Try a longer walk or another destination.';
+                return;
+            }
+            let availablePOIs = nearby.filter(poi => !shownPOIs.includes(poi.name));
             if (availablePOIs.length === 0) {
                 shownPOIs = [];
-                availablePOIs = mockPOIs;
+                availablePOIs = nearby;
             }
             
             currentPOI = availablePOIs[Math.floor(Math.random() * availablePOIs.length)];
@@ -487,7 +527,11 @@
 
         function updateUI() {
             document.querySelector('.poi-name').textContent = currentPOI.name || 'Recommended Place';
-            document.querySelector('.poi-distance').textContent = currentPOI.address || '';
+            const route = readRoute();
+            const off = route ? metresOffRoute(currentPOI, route) : Infinity;
+            const offText = Number.isFinite(off) ? `${(off / 1609.34).toFixed(1)} mi off your route` : '';
+            document.querySelector('.poi-distance').textContent =
+                [currentPOI.address, offText].filter(Boolean).join(' · ');
             
             isLiked = false;
             const heartBtn = document.getElementById('heartBtn');
@@ -614,49 +658,21 @@
             document.getElementById('refreshBtn').addEventListener('click', handleRefresh);
             
             document.getElementById('detailsBtn').addEventListener('click', () => {
-                if (currentPOI) {
-                    console.log('🔍 Current POI data:', currentPOI);
-                    
-                    const name = currentPOI.name || '';
-                    const address = currentPOI.address || '';
-                    const x = currentPOI.X || currentPOI.x || currentPOI.longitude || currentPOI.lon;
-                    const y = currentPOI.Y || currentPOI.y || currentPOI.latitude || currentPOI.lat;
-                    
-                    console.log('📍 Extracted - Name:', name, 'Address:', address, 'X:', x, 'Y:', y);
-                    
-                    let mapsUrl;
-                    
-                    // Priority: Use name + address for search, coordinates as backup for precision
-                    if (name) {
-                        // Search by name, optionally with address for context
-                        const searchQuery = address ? `${name}, ${address}` : name;
-                        
-                        // If we have coordinates, add them to help Google narrow down results
-                        if (x !== undefined && y !== undefined && !isNaN(parseFloat(x)) && !isNaN(parseFloat(y))) {
-                            const lat = parseFloat(y);
-                            const lon = parseFloat(x);
-                            // This searches for the name and centers map near coordinates
-                            mapsUrl = `https://www.google.com/maps/search/${encodeURIComponent(searchQuery)}/@${lat},${lon},15z`;
-                            console.log('✅ Opening Maps with name search:', searchQuery, 'near', lat, lon);
-                        } else {
-                            // Just search by name/address without coordinates
-                            mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(searchQuery)}`;
-                            console.log('✅ Opening Maps with name search:', searchQuery);
-                        }
-                    } else if (x !== undefined && y !== undefined && !isNaN(parseFloat(x)) && !isNaN(parseFloat(y))) {
-                        // Fallback: Only coordinates, no name
-                        const lat = parseFloat(y);
-                        const lon = parseFloat(x);
-                        mapsUrl = `https://www.google.com/maps/search/?api=1&query=${lat},${lon}`;
-                        console.log('⚠️ No name found, using coordinates:', lat, lon);
-                    } else {
-                        // Last resort: Just address
-                        mapsUrl = `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(address || 'location')}`;
-                        console.log('⚠️ Using address fallback:', address);
-                    }
-                    
-                    window.open(mapsUrl, '_blank');
+                if (!currentPOI) {
+                    alert('There is no place to show yet. Wait a moment or try refresh.');
+                    return;
                 }
+                const { name, address } = currentPOI;
+                const lat = parseFloat(currentPOI.Y ?? currentPOI.y ?? currentPOI.latitude ?? currentPOI.lat);
+                const lon = parseFloat(currentPOI.X ?? currentPOI.x ?? currentPOI.longitude ?? currentPOI.lon);
+                const search = [name, address].filter(Boolean).join(', ')
+                    || (Number.isFinite(lat) && Number.isFinite(lon) ? `${lat},${lon}` : '');
+                // Without an address, keep the search in New York
+                const query = address || !name ? search : `${name}, New York, NY`;
+                const url = 'https://www.google.com/maps/search/?api=1&query=' + encodeURIComponent(query);
+                console.log('Opening Maps:', url);
+                // If the browser blocks the new tab, open in this one
+                if (!window.open(url, '_blank')) window.location.href = url;
             });
         });
     </script>
