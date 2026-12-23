@@ -602,79 +602,114 @@
             
             if (starting && destination) {
                 console.log('🗺️ Route:', { starting, destination });
-                sessionStorage.setItem('strollRoute', JSON.stringify({ starting, destination }));
-                window.location.href = 'stroll-poi.html';
+                Promise.all([findPoint('starting-point'), findPoint('destination')])
+                    .then(([from, to]) => {
+                        if (!from || !to) {
+                            alert('Could not find one of those places. Please pick from the suggestions.');
+                            return;
+                        }
+                        sessionStorage.setItem('strollRoute', JSON.stringify({ starting, destination, from, to }));
+                        window.location.href = 'stroll-poi.html';
+                    })
+                    .catch(() => alert('Location search is unavailable. Please try again.'));
             }
         });
     </script>
 
-    <!-- Google Places API - Load after DOM is ready -->
+    <!-- Address suggestions: Photon (free, OpenStreetMap data, no API key) -->
     <script>
-        function initializeGooglePlaces() {
-            const startingInput = document.getElementById('starting-point');
-            const destinationInput = document.getElementById('destination');
-            const startingSuggestions = document.getElementById('starting-suggestions');
-            const destinationSuggestions = document.getElementById('destination-suggestions');
+        // Coordinates of the picked suggestion, or the best match for typed text
+        async function findPoint(inputId) {
+            const input = document.getElementById(inputId);
+            if (input.dataset.lat) return { lat: +input.dataset.lat, lon: +input.dataset.lon };
+            const params = new URLSearchParams({
+                q: input.value.trim(), limit: 1,
+                bbox: '-74.2591,40.5795,-73.7034,40.9176'
+            });
+            const res = await fetch('https://photon.komoot.io/api/?' + params);
+            if (!res.ok) throw new Error('HTTP ' + res.status);
+            const [match] = (await res.json()).features;
+            if (!match) return null;
+            const [lon, lat] = match.geometry.coordinates;
+            return { lat, lon };
+        }
 
-            const nycBounds = new google.maps.LatLngBounds(
-                new google.maps.LatLng(40.5795, -74.2591),
-                new google.maps.LatLng(40.9176, -73.7034)
-            );
+        function setUpSuggestions(inputId, listId) {
+            const input = document.getElementById(inputId);
+            const list = document.getElementById(listId);
+            let timer, controller;
 
-            const service = new google.maps.places.AutocompleteService();
-
-            function handleInput(input, suggestionsList) {
-                input.addEventListener('input', (e) => {
-                    const query = e.target.value.trim();
-                    suggestionsList.innerHTML = '';
-
-                    if (query.length < 2) {
-                        suggestionsList.classList.remove('active');
-                        return;
-                    }
-
-                    service.getPlacePredictions({
-                        input: query,
-                        locationBias: nycBounds,
-                        componentRestrictions: { country: 'us' }
-                    }, (predictions, status) => {
-                        if (status !== google.maps.places.PlacesServiceStatus.OK || !predictions) {
-                            suggestionsList.classList.remove('active');
-                            return;
-                        }
-
-                        predictions.forEach(prediction => {
-                            const li = document.createElement('li');
-                            li.className = 'autocomplete-item';
-                            li.textContent = prediction.description;
-                            li.addEventListener('click', () => {
-                                input.value = prediction.description;
-                                suggestionsList.classList.remove('active');
-                                suggestionsList.innerHTML = '';
-                            });
-                            suggestionsList.appendChild(li);
-                        });
-
-                        suggestionsList.classList.add('active');
-                    });
-                });
-
-                document.addEventListener('click', (e) => {
-                    if (e.target !== input && !suggestionsList.contains(e.target)) {
-                        suggestionsList.classList.remove('active');
-                    }
-                });
+            function close() {
+                list.innerHTML = '';
+                list.classList.remove('active');
             }
 
-            handleInput(startingInput, startingSuggestions);
-            handleInput(destinationInput, destinationSuggestions);
+            input.addEventListener('input', () => {
+                clearTimeout(timer);
+                delete input.dataset.lat; // typed text no longer matches the old pick
+                delete input.dataset.lon;
+                if (controller) controller.abort();
+                close();
+                const query = input.value.trim();
+                if (query.length < 3) return;
+
+                // Wait for a pause in typing, to go easy on the free server
+                timer = setTimeout(async () => {
+                    controller = new AbortController();
+                    const params = new URLSearchParams({
+                        q: query,
+                        limit: 5,
+                        lang: 'en',
+                        bbox: '-74.2591,40.5795,-73.7034,40.9176' // New York City area
+                    });
+                    try {
+                        const res = await fetch('https://photon.komoot.io/api/?' + params,
+                            { signal: controller.signal });
+                        if (!res.ok) throw new Error('HTTP ' + res.status);
+                        const { features } = await res.json();
+
+                        const labels = features.map(({ properties: p }) => {
+                            const street = [p.housenumber, p.street].filter(Boolean).join(' ');
+                            const parts = [p.name, street, p.locality, p.district || p.city, p.postcode];
+                            return [...new Set(parts.filter(Boolean))].join(', ');
+                        });
+
+                        const seen = new Set();
+                        labels.forEach((label, i) => {
+                            if (seen.has(label)) return;
+                            seen.add(label);
+                            const [lon, lat] = features[i].geometry.coordinates;
+                            const li = document.createElement('li');
+                            li.className = 'autocomplete-item';
+                            li.textContent = label;
+                            li.addEventListener('click', () => {
+                                input.value = label;
+                                input.dataset.lat = lat;
+                                input.dataset.lon = lon;
+                                close();
+                            });
+                            list.appendChild(li);
+                        });
+
+                        if (!labels.length) return;
+                        const credit = document.createElement('li');
+                        credit.textContent = '\u00a9 OpenStreetMap contributors';
+                        credit.style.cssText = 'font-size:11px;opacity:0.6;padding:4px 12px';
+                        list.appendChild(credit);
+                        list.classList.add('active');
+                    } catch (err) {
+                        if (err.name !== 'AbortError') console.error('Suggestions failed:', err);
+                    }
+                }, 350);
+            });
+
+            document.addEventListener('click', (e) => {
+                if (e.target !== input && !list.contains(e.target)) list.classList.remove('active');
+            });
         }
 
-        // Check if Google Maps API is loaded
-        if (typeof google !== 'undefined' && google.maps) {
-            initializeGooglePlaces();
-        }
+        setUpSuggestions('starting-point', 'starting-suggestions');
+        setUpSuggestions('destination', 'destination-suggestions');
     </script>
-    <script src="https://maps.googleapis.com/maps/api/js?key=AIzaSyC9QL4PQdqupzoE-VPz0R-L6aKsknVZchY&libraries=places&callback=initializeGooglePlaces&loading=async" async defer></script>
 </body>
 </html>
